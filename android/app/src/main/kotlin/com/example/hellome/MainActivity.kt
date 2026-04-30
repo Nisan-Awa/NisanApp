@@ -21,8 +21,9 @@ class NisanAppWidgetProvider : AppWidgetProvider() {
 
                 // Create a PendingIntent to launch the app when "New Task" is clicked
                 val newTaskIntent = Intent(context, MainActivity::class.java).apply {
-                    action = "newTask" // This is a custom action name
+                    action = Intent.ACTION_VIEW
                     data = Uri.parse("nisanapp://newtask")
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 val newTaskPendingIntent = PendingIntent.getActivity(
                     context,
@@ -34,8 +35,9 @@ class NisanAppWidgetProvider : AppWidgetProvider() {
 
                 // Create a PendingIntent to launch the app when "New Note" is clicked
                 val newNoteIntent = Intent(context, MainActivity::class.java).apply {
-                    action = "newNote"
+                    action = Intent.ACTION_VIEW
                     data = Uri.parse("nisanapp://newnote")
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 val newNotePendingIntent = PendingIntent.getActivity(
                     context,

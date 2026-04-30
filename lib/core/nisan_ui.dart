@@ -125,21 +125,22 @@ class NisanMetricPill extends StatelessWidget {
     final foreground = selected ? Colors.white : theme.colorScheme.onSurface;
     final background =
         selected ? color : Color.lerp(color, theme.colorScheme.surface, 0.86)!;
-
     return NisanSoftPanel(
       onTap: onTap,
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       color: background,
       child: SizedBox(
         width: 118,
+        height: 76,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Row(
               children: [
                 Container(
-                  width: 34,
-                  height: 34,
+                  width: 30,
+                  height: 30,
                   decoration: BoxDecoration(
                     color:
                         selected
@@ -150,7 +151,7 @@ class NisanMetricPill extends StatelessWidget {
                   child: Icon(
                     icon,
                     color: selected ? Colors.white : color,
-                    size: 19,
+                    size: 18,
                   ),
                 ),
                 const Spacer(),
@@ -162,28 +163,31 @@ class NisanMetricPill extends StatelessWidget {
                   ),
               ],
             ),
-            const Spacer(),
-            Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.headlineSmall?.copyWith(
-                color: foreground,
-                fontWeight: FontWeight.w900,
-              ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color:
-                    selected
-                        ? Colors.white.withValues(alpha: 0.86)
-                        : theme.colorScheme.onSurfaceVariant,
-                fontWeight: FontWeight.w700,
-              ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    color: foreground,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color:
+                        selected
+                            ? Colors.white.withValues(alpha: 0.86)
+                            : theme.colorScheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
             ),
           ],
         ),

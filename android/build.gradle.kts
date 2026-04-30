@@ -21,6 +21,16 @@ rootProject.layout.buildDirectory.value(newBuildDir)
 subprojects {
     val newSubprojectBuildDir: Directory = newBuildDir.dir(project.name)
     project.layout.buildDirectory.value(newSubprojectBuildDir)
+    configurations.configureEach {
+        resolutionStrategy.eachDependency {
+            if (requested.group == "org.jetbrains.kotlinx" &&
+                requested.name == "kotlinx-coroutines-android" &&
+                requested.version == "1.+") {
+                useVersion("1.9.0")
+                because("Avoid resolving a dynamic Maven version during local Android builds.")
+            }
+        }
+    }
 }
 subprojects {
     project.evaluationDependsOn(":app")

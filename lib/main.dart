@@ -9,6 +9,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 // Firebase Imports
 import 'package:cloud_firestore/cloud_firestore.dart' hide Expression;
@@ -45,6 +47,8 @@ import 'package:math_expressions/math_expressions.dart' hide Stack;
 import 'package:home_widget/home_widget.dart';
 import 'package:confetti/confetti.dart'; // Make sure to import
 import 'package:animate_do/animate_do.dart';
+import 'package:chewie/chewie.dart';
+import 'package:video_player/video_player.dart';
 
 // --- NEW IMPORTS FOR FILE VIEWING ---
 import 'package:open_app_file/open_app_file.dart';
@@ -130,6 +134,25 @@ class Constants {
   static const String notesCollection = 'notes';
 }
 
+final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
+
+void openTaskFromNotificationPayload(String? payload) {
+  if (payload == null || !payload.startsWith('task:')) return;
+  final taskId = payload.substring('task:'.length);
+  if (taskId.isEmpty) return;
+
+  void navigate() {
+    final navigator = appNavigatorKey.currentState;
+    if (navigator == null) {
+      Future.delayed(const Duration(milliseconds: 350), navigate);
+      return;
+    }
+    navigator.pushNamed(Constants.taskDetailRoute, arguments: taskId);
+  }
+
+  navigate();
+}
+
 // --- /lib/src/data/notification_service.dart ---
 // --- /lib/src/data/notification_service.dart ---
 class NotificationService {
@@ -197,9 +220,19 @@ class NotificationService {
       settings: settings,
       onDidReceiveNotificationResponse: (fln.NotificationResponse response) {
         _logger.log("Notification tapped with payload: ${response.payload}");
-        // TODO: Add navigation logic here if needed when reminder is tapped
+        openTaskFromNotificationPayload(response.payload);
       },
     );
+
+    final launchDetails =
+        await _notificationsPlugin.getNotificationAppLaunchDetails();
+    final launchResponse = launchDetails?.notificationResponse;
+    if (launchDetails?.didNotificationLaunchApp == true &&
+        launchResponse?.payload != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        openTaskFromNotificationPayload(launchResponse!.payload);
+      });
+    }
     _logger.log("NotificationService Initialized.");
   }
 
@@ -323,6 +356,7 @@ class NotificationService {
     String title,
     String body,
     DateTime scheduledTime,
+    String payload,
   ) async {
     if (!kIsWeb && (Platform.isWindows || Platform.isLinux)) return;
     if (scheduledTime.isBefore(DateTime.now())) {
@@ -342,12 +376,13 @@ class NotificationService {
       title: title,
       body: body,
       scheduledDate: tz.TZDateTime.from(scheduledTime, tz.local),
-      notificationDetails: _highPriorityDetails,
+      notificationDetails: _reminderDetails,
       androidScheduleMode: fln.AndroidScheduleMode.exactAllowWhileIdle,
+      payload: payload,
       // The 'uiLocalNotificationDateInterpretation' parameter has been removed.
     );
     _logger.log(
-      "Scheduled HIGH PRIORITY notification for task '$title' at $scheduledTime",
+      "Scheduled task reminder notification for task '$title' at $scheduledTime",
     );
   }
 
@@ -358,7 +393,7 @@ class NotificationService {
 }
 
 // --- /lib/src/data/models/attachment_model.dart ---
-enum AttachmentType { image, pdf, audio, other }
+enum AttachmentType { image, pdf, audio, other, video }
 
 class Attachment {
   final String id;
@@ -389,6 +424,115 @@ class Attachment {
           (map['type'] != null && map['type'] < AttachmentType.values.length)
               ? AttachmentType.values[map['type']]
               : AttachmentType.other,
+    );
+  }
+}
+
+AttachmentType getAttachmentTypeFromFileName(String fileName) {
+  final ext = p_path.extension(fileName).toLowerCase();
+  if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'].contains(ext)) {
+    return AttachmentType.image;
+  }
+  if (ext == '.pdf') return AttachmentType.pdf;
+  if (['.m4a', '.mp3', '.wav', '.aac'].contains(ext)) {
+    return AttachmentType.audio;
+  }
+  if (['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'].contains(ext)) {
+    return AttachmentType.video;
+  }
+  return AttachmentType.other;
+}
+
+Future<Attachment?> pickAndCopyLocalAttachment() async {
+  if (kIsWeb) return null;
+  final result = await FilePicker.pickFiles(type: FileType.any);
+  if (result == null || result.files.single.path == null) return null;
+
+  final sourceFile = File(result.files.single.path!);
+  final appDir = await getApplicationDocumentsDirectory();
+  final attachmentDir = Directory(p_path.join(appDir.path, 'attachments'));
+  if (!await attachmentDir.exists()) {
+    await attachmentDir.create(recursive: true);
+  }
+
+  final originalName = p_path.basename(sourceFile.path);
+  final extension = p_path.extension(originalName);
+  final baseName = p_path.basenameWithoutExtension(originalName);
+  final safeBaseName = baseName.replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_');
+  final storedName =
+      '${DateTime.now().millisecondsSinceEpoch}_${const Uuid().v4()}_$safeBaseName$extension';
+  final newFile = await sourceFile.copy(
+    p_path.join(attachmentDir.path, storedName),
+  );
+
+  return Attachment(
+    id: const Uuid().v4(),
+    localPath: newFile.path,
+    fileName: originalName,
+    type: getAttachmentTypeFromFileName(originalName),
+  );
+}
+
+Future<void> openLocalAttachment(
+  BuildContext context,
+  Attachment attachment,
+) async {
+  if (kIsWeb) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text('Local file preview is not supported on Web.'),
+        backgroundColor: Theme.of(context).colorScheme.error,
+      ),
+    );
+    return;
+  }
+
+  final file = File(attachment.localPath);
+  if (!await file.exists()) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text('File not found. It may have been deleted.'),
+        backgroundColor: Theme.of(context).colorScheme.error,
+      ),
+    );
+    return;
+  }
+
+  try {
+    if (attachment.type == AttachmentType.image) {
+      if (!context.mounted) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ImageViewerScreen(imagePath: file.path),
+        ),
+      );
+    } else if (attachment.type == AttachmentType.pdf) {
+      if (!context.mounted) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => PdfViewerScreen(filePath: file.path)),
+      );
+    } else if (attachment.type == AttachmentType.video) {
+      if (!context.mounted) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => LocalVideoViewerScreen(filePath: file.path),
+        ),
+      );
+    } else {
+      final result = await OpenAppFile.open(file.path);
+      if (result.type != ResultType.done) throw Exception(result.message);
+    }
+  } catch (e) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text('Could not open file.'),
+        backgroundColor: Theme.of(context).colorScheme.error,
+      ),
     );
   }
 }
@@ -506,6 +650,7 @@ class Task {
 
   int get dueDayNotificationId => id.hashCode.abs();
   int get thirtyMinNotificationId => (id.hashCode.abs() + 1);
+  int get fortyFiveMinNotificationId => (id.hashCode.abs() + 45);
 
   Task copyWith({
     String? id,
@@ -1437,8 +1582,7 @@ class AuthService {
   }
 
   fb_auth.User? get currentUser => _firebaseAuth.currentUser;
-  Stream<fb_auth.User?> get authStateChanges =>
-      _firebaseAuth.authStateChanges();
+  Stream<fb_auth.User?> get authStateChanges => _firebaseAuth.userChanges();
 
   Future<void> signInWithEmailAndPassword({
     required String email,
@@ -2217,32 +2361,23 @@ class TaskManager extends ChangeNotifier {
 
   Future<void> _scheduleNotificationsForTask(Task task) async {
     if (task.dueDate == null || task.isComplete || task.isArchived) return;
-    final dueDay = task.dueDate!;
-    final dueDayNotificationTime = DateTime(
-      dueDay.year,
-      dueDay.month,
-      dueDay.day,
-      9,
-      0,
-    );
+    final dueTime = task.dueDate!;
+    final reminderTime = dueTime.subtract(const Duration(minutes: 45));
     await _notificationService.scheduleTaskReminder(
-      task.dueDayNotificationId,
-      "Task Due Today: ${task.title}",
-      "Don't forget to complete it!",
-      dueDayNotificationTime,
-    );
-    final thirtyMinReminderTime = dueDay.subtract(const Duration(minutes: 30));
-    await _notificationService.scheduleTaskReminder(
-      task.thirtyMinNotificationId,
-      "Reminder: ${task.title}",
-      "Due in 30 minutes at ${DateFormat.jm().format(dueDay)}",
-      thirtyMinReminderTime,
+      task.fortyFiveMinNotificationId,
+      "A gentle heads-up",
+      "${task.title} is due at ${DateFormat.jm().format(dueTime)}. Tap when you want to review it.",
+      reminderTime,
+      'task:${task.id}',
     );
   }
 
   Future<void> _cancelNotificationsForTask(Task task) async {
     await _notificationService.cancelNotification(task.dueDayNotificationId);
     await _notificationService.cancelNotification(task.thirtyMinNotificationId);
+    await _notificationService.cancelNotification(
+      task.fortyFiveMinNotificationId,
+    );
   }
 
   DateTime _calculateNextRecurrence(
@@ -2866,6 +3001,7 @@ class NisanApp extends StatelessWidget {
       builder: (ctx, themeManager, child) {
         return MaterialApp(
           title: 'NisanApp',
+          navigatorKey: appNavigatorKey,
           themeMode: themeManager.themeMode,
           theme: NisanAppTheme.light(),
           darkTheme: NisanAppTheme.dark(),
@@ -4358,6 +4494,7 @@ class _MainScreenState extends State<MainScreen>
         .listen(
           (receive_intent.Intent? intent) {
             _handleSharedIntent(intent);
+            _handleDeepLinkIntent(intent);
           },
           onError: (err) {
             _logger.log("ReceiveIntent Stream Error: $err");
@@ -4368,6 +4505,7 @@ class _MainScreenState extends State<MainScreen>
       final receive_intent.Intent? initialIntent =
           await receive_intent.ReceiveIntent.getInitialIntent();
       _handleSharedIntent(initialIntent);
+      _handleDeepLinkIntent(initialIntent);
     } catch (e) {
       _logger.log("Error getting initial intent: $e");
     }
@@ -4394,22 +4532,43 @@ class _MainScreenState extends State<MainScreen>
     }
   }
 
+  void _handleDeepLinkIntent(receive_intent.Intent? intent) {
+    final data = intent?.data;
+    if (data == null || data.isEmpty) return;
+    final uri = Uri.tryParse(data);
+    if (uri == null || uri.scheme != 'nisanapp') return;
+    _handleWidgetUri(uri);
+  }
+
+  void _handleWidgetUri(Uri uri) {
+    final target =
+        uri.host.isNotEmpty
+            ? uri.host
+            : (uri.pathSegments.isNotEmpty ? uri.pathSegments.first : '');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (target == 'newtask') {
+        _logger.log("Opening New Task from widget.");
+        Navigator.pushNamed(context, Constants.addTaskRoute);
+      } else if (target == 'newnote') {
+        _logger.log("Opening New Note from widget.");
+        Navigator.pushNamed(context, Constants.noteDetailRoute);
+      }
+    });
+  }
+
   Future<void> _initWidgetClickListener() async {
     if (kIsWeb || (!Platform.isAndroid && !Platform.isIOS)) return;
+    final initialUri = await HomeWidget.initiallyLaunchedFromHomeWidget();
+    if (initialUri != null) {
+      _logger.log("Widget cold-start URI: $initialUri");
+      _handleWidgetUri(initialUri);
+    }
+
     _uriLinkSubscription = HomeWidget.widgetClicked.listen((Uri? uri) {
       _logger.log("Widget clicked with URI: $uri");
       if (uri != null) {
-        if (uri.host == 'newtask') {
-          _logger.log("New Task button clicked!");
-          if (mounted) {
-            Navigator.pushNamed(context, Constants.addTaskRoute);
-          }
-        } else if (uri.host == 'newnote') {
-          _logger.log("New Note button clicked!");
-          if (mounted) {
-            Navigator.pushNamed(context, Constants.noteDetailRoute);
-          }
-        }
+        _handleWidgetUri(uri);
       }
     });
   }
@@ -5088,6 +5247,235 @@ class _AnimatedListItemState extends State<AnimatedListItem>
   }
 }
 
+enum DashboardTaskView { focus, streak, overdue, today, important, priorities }
+
+class SmartTaskListScreen extends StatelessWidget {
+  final DashboardTaskView view;
+
+  const SmartTaskListScreen({super.key, required this.view});
+
+  @override
+  Widget build(BuildContext context) {
+    return Consumer<TaskManager>(
+      builder: (context, taskManager, _) {
+        final tasks = _tasksForView(taskManager);
+        return Scaffold(
+          appBar: AppBar(title: Text(_title(taskManager, tasks.length))),
+          body:
+              tasks.isEmpty
+                  ? _SmartTaskEmptyState(
+                    icon: _icon,
+                    title: _emptyTitle,
+                    message: _emptyMessage,
+                    actionLabel:
+                        view == DashboardTaskView.streak ? null : "Add task",
+                  )
+                  : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(0, 8, 0, 88),
+                    itemCount: tasks.length,
+                    itemBuilder: (context, index) {
+                      final task = tasks[index];
+                      return AnimatedListItem(
+                        index: index,
+                        child: TaskListItem(
+                          task: task,
+                          onTap:
+                              () => Navigator.pushNamed(
+                                context,
+                                Constants.taskDetailRoute,
+                                arguments: task.id,
+                              ),
+                          onLongPress: () {},
+                        ),
+                      );
+                    },
+                  ),
+          floatingActionButton:
+              view == DashboardTaskView.streak
+                  ? null
+                  : FloatingActionButton.extended(
+                    onPressed:
+                        () => Navigator.pushNamed(
+                          context,
+                          Constants.addTaskRoute,
+                        ),
+                    icon: const Icon(Icons.add),
+                    label: const Text("New task"),
+                  ),
+        );
+      },
+    );
+  }
+
+  IconData get _icon {
+    switch (view) {
+      case DashboardTaskView.focus:
+        return Icons.center_focus_strong_rounded;
+      case DashboardTaskView.streak:
+        return Icons.local_fire_department_rounded;
+      case DashboardTaskView.overdue:
+        return Icons.warning_amber_rounded;
+      case DashboardTaskView.today:
+        return Icons.calendar_today_rounded;
+      case DashboardTaskView.important:
+        return Icons.priority_high_rounded;
+      case DashboardTaskView.priorities:
+        return Icons.star_rounded;
+    }
+  }
+
+  String _title(TaskManager taskManager, int count) {
+    switch (view) {
+      case DashboardTaskView.focus:
+        return "Focus Tasks ($count)";
+      case DashboardTaskView.streak:
+        return "${taskManager.currentStreak} Day Streak";
+      case DashboardTaskView.overdue:
+        return "Overdue Tasks ($count)";
+      case DashboardTaskView.today:
+        return "Today's Tasks ($count)";
+      case DashboardTaskView.important:
+        return "Important Tasks ($count)";
+      case DashboardTaskView.priorities:
+        return "Today's Priorities ($count)";
+    }
+  }
+
+  String get _emptyTitle {
+    switch (view) {
+      case DashboardTaskView.streak:
+        return "No streak activity today";
+      case DashboardTaskView.overdue:
+        return "Nothing overdue";
+      case DashboardTaskView.today:
+        return "No tasks due today";
+      case DashboardTaskView.important:
+        return "No important tasks";
+      case DashboardTaskView.priorities:
+        return "No priorities selected";
+      case DashboardTaskView.focus:
+        return "No focus tasks";
+    }
+  }
+
+  String get _emptyMessage {
+    switch (view) {
+      case DashboardTaskView.streak:
+        return "Complete a task today to keep your streak moving.";
+      case DashboardTaskView.overdue:
+        return "You are clear here. Reschedule or add work only when it matters.";
+      case DashboardTaskView.today:
+        return "Add a task with today's due date when you are ready to plan.";
+      case DashboardTaskView.important:
+        return "Mark a task as high priority to make it appear here.";
+      case DashboardTaskView.priorities:
+        return "Use Plan today to choose your top tasks for the day.";
+      case DashboardTaskView.focus:
+        return "High priority and due-today tasks appear here for quick action.";
+    }
+  }
+
+  List<Task> _tasksForView(TaskManager taskManager) {
+    final today = DateUtils.dateOnly(DateTime.now());
+    final tasks =
+        taskManager.originalTasks.where((task) {
+          if (task.isArchived) return false;
+          switch (view) {
+            case DashboardTaskView.focus:
+              return !task.isComplete &&
+                  (task.isDailyPriority ||
+                      task.priority == Priority.high ||
+                      (task.dueDate != null &&
+                          !DateUtils.dateOnly(task.dueDate!).isAfter(today)));
+            case DashboardTaskView.streak:
+              return task.isComplete &&
+                  task.completionTimestamp != null &&
+                  DateUtils.isSameDay(task.completionTimestamp, today);
+            case DashboardTaskView.overdue:
+              return !task.isComplete &&
+                  task.dueDate != null &&
+                  DateUtils.dateOnly(task.dueDate!).isBefore(today);
+            case DashboardTaskView.today:
+              return !task.isComplete &&
+                  task.dueDate != null &&
+                  DateUtils.isSameDay(task.dueDate, today);
+            case DashboardTaskView.important:
+              return !task.isComplete && task.priority == Priority.high;
+            case DashboardTaskView.priorities:
+              return !task.isComplete && task.isDailyPriority;
+          }
+        }).toList();
+
+    tasks.sort((a, b) {
+      if (a.isDailyPriority != b.isDailyPriority)
+        return a.isDailyPriority ? -1 : 1;
+      final aDue = a.dueDate;
+      final bDue = b.dueDate;
+      if (aDue == null && bDue == null) {
+        return b.creationTimestamp.compareTo(a.creationTimestamp);
+      }
+      if (aDue == null) return 1;
+      if (bDue == null) return -1;
+      return aDue.compareTo(bDue);
+    });
+    return tasks;
+  }
+}
+
+class _SmartTaskEmptyState extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String message;
+  final String? actionLabel;
+
+  const _SmartTaskEmptyState({
+    required this.icon,
+    required this.title,
+    required this.message,
+    this.actionLabel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 72, color: Theme.of(context).colorScheme.primary),
+            const SizedBox(height: 16),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: Theme.of(
+                context,
+              ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w900),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            if (actionLabel != null) ...[
+              const SizedBox(height: 20),
+              FilledButton.icon(
+                onPressed:
+                    () => Navigator.pushNamed(context, Constants.addTaskRoute),
+                icon: const Icon(Icons.add),
+                label: Text(actionLabel!),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class TasksView extends StatefulWidget {
   const TasksView({super.key});
 
@@ -5127,6 +5515,13 @@ class _TasksViewState extends State<TasksView> {
   void dispose() {
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _openSmartTaskList(DashboardTaskView view) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => SmartTaskListScreen(view: view)),
+    );
   }
 
   Widget _buildGamerProfile(BuildContext context, TaskManager taskManager) {
@@ -5290,12 +5685,7 @@ class _TasksViewState extends State<TasksView> {
               const SizedBox(width: 10),
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed:
-                      () => taskManager.applySmartFilter(
-                        taskManager.dueTodayCount > 0
-                            ? SmartFilter.dueToday
-                            : SmartFilter.highPriority,
-                      ),
+                  onPressed: () => _openSmartTaskList(DashboardTaskView.focus),
                   icon: const Icon(Icons.center_focus_strong_rounded),
                   label: const Text("Focus"),
                   style: OutlinedButton.styleFrom(
@@ -5351,21 +5741,21 @@ class _TasksViewState extends State<TasksView> {
       title = "Recover overdue work";
       message =
           "Clear the oldest overdue item or reschedule what no longer fits.";
-      action = () => taskManager.applySmartFilter(SmartFilter.overdue);
+      action = () => _openSmartTaskList(DashboardTaskView.overdue);
       actionLabel = "Review";
     } else if (taskManager.dueTodayCount > 0) {
       icon = Icons.today_rounded;
       title = "Today is active";
       message =
           "Group today's tasks by urgency and finish the smallest one first.";
-      action = () => taskManager.applySmartFilter(SmartFilter.dueToday);
+      action = () => _openSmartTaskList(DashboardTaskView.today);
       actionLabel = "Open";
     } else if (taskManager.highPriorityCount > 0) {
       icon = Icons.priority_high_rounded;
       title = "Protect priority time";
       message =
           "High priority tasks are easier when you handle them before new work.";
-      action = () => taskManager.applySmartFilter(SmartFilter.highPriority);
+      action = () => _openSmartTaskList(DashboardTaskView.important);
       actionLabel = "Focus";
     }
 
@@ -5501,9 +5891,9 @@ class _TasksViewState extends State<TasksView> {
         taskManager.activeSmartFilter == SmartFilter.highPriority;
 
     return SizedBox(
-      height: 126,
+      height: 132,
       child: ListView(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         scrollDirection: Axis.horizontal,
         children: [
           NisanMetricPill(
@@ -5511,6 +5901,7 @@ class _TasksViewState extends State<TasksView> {
             value: "${taskManager.currentStreak}",
             icon: Icons.local_fire_department_rounded,
             color: const Color(0xFFE85D04),
+            onTap: () => _openSmartTaskList(DashboardTaskView.streak),
           ),
           if (taskManager.dailyPriorityCount > 0)
             NisanMetricPill(
@@ -5519,8 +5910,7 @@ class _TasksViewState extends State<TasksView> {
               icon: Icons.star_rounded,
               color: const Color(0xFF276EF1),
               selected: isPriorityActive,
-              onTap:
-                  () => taskManager.applySmartFilter(SmartFilter.dailyPriority),
+              onTap: () => _openSmartTaskList(DashboardTaskView.priorities),
             ),
           NisanMetricPill(
             label: "Overdue",
@@ -5528,7 +5918,7 @@ class _TasksViewState extends State<TasksView> {
             icon: Icons.warning_amber_rounded,
             color: const Color(0xFFE03131),
             selected: isOverdueActive,
-            onTap: () => taskManager.applySmartFilter(SmartFilter.overdue),
+            onTap: () => _openSmartTaskList(DashboardTaskView.overdue),
           ),
           NisanMetricPill(
             label: "Today",
@@ -5536,7 +5926,7 @@ class _TasksViewState extends State<TasksView> {
             icon: Icons.calendar_today_rounded,
             color: const Color(0xFF0CA678),
             selected: isDueTodayActive,
-            onTap: () => taskManager.applySmartFilter(SmartFilter.dueToday),
+            onTap: () => _openSmartTaskList(DashboardTaskView.today),
           ),
           NisanMetricPill(
             label: "Important",
@@ -5544,7 +5934,7 @@ class _TasksViewState extends State<TasksView> {
             icon: Icons.priority_high_rounded,
             color: const Color(0xFF9C36B5),
             selected: isHighPriorityActive,
-            onTap: () => taskManager.applySmartFilter(SmartFilter.highPriority),
+            onTap: () => _openSmartTaskList(DashboardTaskView.important),
           ),
         ],
       ),
@@ -6869,7 +7259,6 @@ class _TaskDetailScreenState extends State<TaskDetailScreen> {
   // --- REPLACE IN: _TaskDetailScreenState ---
 
   Future<void> _attachFile() async {
-    // 1. Check for Web environment to prevent crash
     if (kIsWeb) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -6882,100 +7271,27 @@ class _TaskDetailScreenState extends State<TaskDetailScreen> {
       return;
     }
 
-    // 2. Original Mobile Logic
-    FilePickerResult? result = await FilePicker.pickFiles(type: FileType.any);
-    if (result != null && result.files.single.path != null) {
-      try {
-        File sourceFile = File(result.files.single.path!);
-        final appDir = await getApplicationDocumentsDirectory();
-        final fileName = p_path.basename(sourceFile.path);
-        final newPath = p_path.join(appDir.path, fileName);
-        final newFile = await sourceFile.copy(newPath);
-
-        final type = _getAttachmentType(fileName);
-
-        setState(() {
-          _attachments.add(
-            Attachment(
-              id: const Uuid().v4(),
-              localPath: newFile.path,
-              fileName: fileName,
-              type: type,
-            ),
-          );
-        });
+    try {
+      final attachment = await pickAndCopyLocalAttachment();
+      if (attachment != null && mounted) {
+        setState(() => _attachments.add(attachment));
         HapticFeedback.lightImpact();
-      } catch (e) {
-        _logger.log("Error attaching file: $e");
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Error attaching file: ${e.toString()}'),
-              backgroundColor: Theme.of(context).colorScheme.error,
-            ),
-          );
-        }
+      }
+    } catch (e) {
+      _logger.log("Error attaching file: $e");
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Error attaching file: ${e.toString()}'),
+            backgroundColor: Theme.of(context).colorScheme.error,
+          ),
+        );
       }
     }
   }
 
   Future<void> _viewAttachment(Attachment attachment) async {
-    // 1. Check for Web
-    if (kIsWeb) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Text('Local file preview is not supported on Web.'),
-          backgroundColor: Theme.of(context).colorScheme.error,
-        ),
-      );
-      return;
-    }
-
-    // 2. Original Mobile Logic
-    final file = File(attachment.localPath);
-    if (!await file.exists()) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: const Text('File not found. It may have been deleted.'),
-            backgroundColor: Theme.of(context).colorScheme.error,
-          ),
-        );
-      }
-      return;
-    }
-
-    try {
-      if (attachment.type == AttachmentType.image) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => ImageViewerScreen(imagePath: file.path),
-          ),
-        );
-      } else if (attachment.type == AttachmentType.pdf) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => PdfViewerScreen(filePath: file.path),
-          ),
-        );
-      } else {
-        final result = await OpenAppFile.open(file.path);
-        if (result.type != ResultType.done) {
-          throw Exception(result.message);
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: const Text('Could not open file.'),
-            backgroundColor: Theme.of(context).colorScheme.error,
-          ),
-        );
-      }
-    }
+    await openLocalAttachment(context, attachment);
   }
 
   void _linkNote() {
@@ -6990,13 +7306,7 @@ class _TaskDetailScreenState extends State<TaskDetailScreen> {
   }
 
   AttachmentType _getAttachmentType(String fileName) {
-    final ext = p_path.extension(fileName).toLowerCase();
-    if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'].contains(ext))
-      return AttachmentType.image;
-    if (ext == '.pdf') return AttachmentType.pdf;
-    if (['.m4a', '.mp3', '.wav', '.aac'].contains(ext))
-      return AttachmentType.audio;
-    return AttachmentType.other;
+    return getAttachmentTypeFromFileName(fileName);
   }
 
   @override
@@ -7954,11 +8264,22 @@ class AboutScreen extends StatelessWidget {
           _buildFeatureCard(
             context,
             icon: Icons.note_alt_outlined,
-            title: 'Integrated Notebook',
+            title: 'Integrated Smart Notebook',
             points: [
               'Seamlessly switch between tasks and notes.',
-              'A simple, clean interface for capturing your thoughts.',
+              'Study Board: write with finger or pen, arrange diagrams, add video references, bookmark pages, and style local-only note boards.',
+              'Book, grid, and plain paper modes help organize study, work, and creative notes.',
               'Auto-saving ensures your ideas are never lost.',
+            ],
+          ),
+          _buildFeatureCard(
+            context,
+            icon: Icons.video_library_outlined,
+            title: 'Local Media Study Tools',
+            points: [
+              'Attach images, documents, and videos to notes for richer study and work sessions.',
+              'Watch local videos in-app and keep notes beside the material you are studying.',
+              'New rich-note board data is saved on the device to avoid extra Firebase storage cost.',
             ],
           ),
           _buildFeatureCard(
@@ -8635,6 +8956,1269 @@ class NoteListItem extends StatelessWidget {
 // --- /lib/src/features/notes/presentation/edit_note_screen.dart ---
 // REPLACE THE ENTIRE EditNoteScreen CLASS with this:
 
+class LocalBoardStroke {
+  final Color color;
+  final double width;
+  final double opacity;
+  final List<Offset> points;
+
+  LocalBoardStroke({
+    required this.color,
+    required this.width,
+    required this.opacity,
+    required this.points,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'color': color.value,
+    'width': width,
+    'opacity': opacity,
+    'points': points.map((p) => {'x': p.dx, 'y': p.dy}).toList(),
+  };
+
+  factory LocalBoardStroke.fromJson(Map<String, dynamic> json) {
+    return LocalBoardStroke(
+      color: Color(json['color'] ?? Colors.black.value),
+      width: (json['width'] as num?)?.toDouble() ?? 4,
+      opacity: (json['opacity'] as num?)?.toDouble() ?? 1,
+      points:
+          (json['points'] as List? ?? [])
+              .map(
+                (p) => Offset(
+                  ((p as Map)['x'] as num?)?.toDouble() ?? 0,
+                  (p['y'] as num?)?.toDouble() ?? 0,
+                ),
+              )
+              .toList(),
+    );
+  }
+}
+
+class LocalBoardItem {
+  final String id;
+  final String type;
+  String? text;
+  Attachment? attachment;
+  double x;
+  double y;
+  double width;
+  double height;
+  Color color;
+  double fontSize;
+  bool bullets;
+
+  LocalBoardItem({
+    required this.id,
+    required this.type,
+    this.text,
+    this.attachment,
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+    required this.color,
+    this.fontSize = 16,
+    this.bullets = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'type': type,
+    'text': text,
+    'attachment': attachment?.toMap(),
+    'x': x,
+    'y': y,
+    'width': width,
+    'height': height,
+    'color': color.value,
+    'fontSize': fontSize,
+    'bullets': bullets,
+  };
+
+  factory LocalBoardItem.fromJson(Map<String, dynamic> json) {
+    return LocalBoardItem(
+      id: json['id'] ?? const Uuid().v4(),
+      type: json['type'] ?? 'text',
+      text: json['text'],
+      attachment:
+          json['attachment'] is Map
+              ? Attachment.fromMap(
+                Map<String, dynamic>.from(json['attachment']),
+              )
+              : null,
+      x: (json['x'] as num?)?.toDouble() ?? 24,
+      y: (json['y'] as num?)?.toDouble() ?? 120,
+      width: (json['width'] as num?)?.toDouble() ?? 220,
+      height: (json['height'] as num?)?.toDouble() ?? 140,
+      color: Color(json['color'] ?? Colors.black87.value),
+      fontSize: (json['fontSize'] as num?)?.toDouble() ?? 16,
+      bullets: json['bullets'] ?? false,
+    );
+  }
+}
+
+class NoteStudyBoardData {
+  bool bookmarked;
+  String emoji;
+  int themeIndex;
+  int paperIndex;
+  final List<LocalBoardStroke> strokes;
+  final List<LocalBoardItem> items;
+
+  NoteStudyBoardData({
+    this.bookmarked = false,
+    this.emoji = '📘',
+    this.themeIndex = 0,
+    this.paperIndex = 0,
+    List<LocalBoardStroke>? strokes,
+    List<LocalBoardItem>? items,
+  }) : strokes = strokes ?? [],
+       items = items ?? [];
+
+  Map<String, dynamic> toJson() => {
+    'bookmarked': bookmarked,
+    'emoji': emoji,
+    'themeIndex': themeIndex,
+    'paperIndex': paperIndex,
+    'strokes': strokes.map((s) => s.toJson()).toList(),
+    'items': items.map((i) => i.toJson()).toList(),
+  };
+
+  factory NoteStudyBoardData.fromJson(String? raw) {
+    if (raw == null || raw.isEmpty) return NoteStudyBoardData();
+    try {
+      final json = jsonDecode(raw) as Map<String, dynamic>;
+      return NoteStudyBoardData(
+        bookmarked: json['bookmarked'] ?? false,
+        emoji: json['emoji'] ?? '📘',
+        themeIndex: json['themeIndex'] ?? 0,
+        paperIndex: json['paperIndex'] ?? 0,
+        strokes:
+            (json['strokes'] as List? ?? [])
+                .map(
+                  (s) =>
+                      LocalBoardStroke.fromJson(Map<String, dynamic>.from(s)),
+                )
+                .toList(),
+        items:
+            (json['items'] as List? ?? [])
+                .map(
+                  (i) => LocalBoardItem.fromJson(Map<String, dynamic>.from(i)),
+                )
+                .toList(),
+      );
+    } catch (_) {
+      return NoteStudyBoardData();
+    }
+  }
+}
+
+class NoteStudyBoardScreen extends StatefulWidget {
+  final String noteId;
+  final String noteTitle;
+
+  const NoteStudyBoardScreen({
+    super.key,
+    required this.noteId,
+    required this.noteTitle,
+  });
+
+  @override
+  State<NoteStudyBoardScreen> createState() => _NoteStudyBoardScreenState();
+}
+
+class _NoteStudyBoardScreenState extends State<NoteStudyBoardScreen> {
+  static const Map<String, List<String>> _emojiSections = {
+    'Study': [
+      '📘',
+      '📚',
+      '📖',
+      '🧠',
+      '💡',
+      '✏️',
+      '📝',
+      '🔬',
+      '🧪',
+      '🧬',
+      '🩺',
+      '🫀',
+      '🫁',
+      '🦴',
+      '👁️',
+      '🎓',
+      '🏫',
+      '📐',
+      '📏',
+      '🧮',
+      '🔭',
+      '🌍',
+      '🗺️',
+      '🧭',
+    ],
+    'Work': [
+      '💼',
+      '📊',
+      '📈',
+      '📉',
+      '🗂️',
+      '📌',
+      '📎',
+      '🗓️',
+      '⏰',
+      '✅',
+      '☑️',
+      '🎯',
+      '🚀',
+      '⚙️',
+      '🛠️',
+      '💻',
+      '🖥️',
+      '📱',
+      '☎️',
+      '✉️',
+      '🤝',
+      '🏆',
+      '💬',
+      '🧾',
+    ],
+    'Mood': [
+      '😀',
+      '😃',
+      '😄',
+      '😁',
+      '🙂',
+      '😊',
+      '😍',
+      '🥰',
+      '😎',
+      '🤩',
+      '🥳',
+      '😌',
+      '🤔',
+      '🧐',
+      '😴',
+      '😤',
+      '😭',
+      '😇',
+      '🙏',
+      '👏',
+      '🙌',
+      '💪',
+      '🤍',
+      '💜',
+    ],
+    'Marks': [
+      '⭐',
+      '🌟',
+      '✨',
+      '🔥',
+      '⚡',
+      '💥',
+      '💯',
+      '❗',
+      '❓',
+      '🔴',
+      '🟡',
+      '🟢',
+      '🔵',
+      '🟣',
+      '⬆️',
+      '⬇️',
+      '➡️',
+      '⬅️',
+      '🔁',
+      '🔒',
+      '🔓',
+      '📍',
+      '🚩',
+      '🏁',
+    ],
+    'Life': [
+      '🎨',
+      '🎵',
+      '🎧',
+      '🎬',
+      '📷',
+      '🏃',
+      '🧘',
+      '🍎',
+      '☕',
+      '🌱',
+      '🌿',
+      '🌸',
+      '🌞',
+      '🌙',
+      '☁️',
+      '🌧️',
+      '🏠',
+      '🚗',
+      '✈️',
+      '🛒',
+      '🎁',
+      '💰',
+      '🕊️',
+      '❤️',
+    ],
+  };
+  static const _colors = [
+    Colors.black87,
+    Color(0xFFE03131),
+    Color(0xFF1971C2),
+    Color(0xFF2F9E44),
+    Color(0xFFF08C00),
+    Color(0xFF9C36B5),
+  ];
+  static const _themes = [
+    Color(0xFFFFFEF7),
+    Color(0xFFF8FAFC),
+    Color(0xFFF1F8E9),
+    Color(0xFFFFF4E6),
+    Color(0xFFF3F0FF),
+  ];
+
+  NoteStudyBoardData _data = NoteStudyBoardData();
+  final List<LocalBoardStroke> _redoStrokes = [];
+  final List<LocalBoardItem> _redoItems = [];
+  bool _isDrawing = false;
+  Color _penColor = Colors.black87;
+  double _penWidth = 4;
+  double _penOpacity = 1;
+  Timer? _saveTimer;
+
+  String get _prefsKey => 'local_note_board_${widget.noteId}';
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _saveTimer?.cancel();
+    _save();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      _data = NoteStudyBoardData.fromJson(prefs.getString(_prefsKey));
+    });
+  }
+
+  Future<void> _save() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefsKey, jsonEncode(_data.toJson()));
+  }
+
+  void _markChanged() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 500), _save);
+  }
+
+  void _startStroke(Offset point) {
+    setState(() {
+      _redoStrokes.clear();
+      _data.strokes.add(
+        LocalBoardStroke(
+          color: _penColor,
+          width: _penWidth,
+          opacity: _penOpacity,
+          points: [point],
+        ),
+      );
+    });
+    _markChanged();
+  }
+
+  void _addStrokePoint(Offset point) {
+    if (_data.strokes.isEmpty) return;
+    setState(() => _data.strokes.last.points.add(point));
+    _markChanged();
+  }
+
+  void _undo() {
+    setState(() {
+      if (_data.items.isNotEmpty) {
+        _redoItems.add(_data.items.removeLast());
+      } else if (_data.strokes.isNotEmpty) {
+        _redoStrokes.add(_data.strokes.removeLast());
+      }
+    });
+    _markChanged();
+  }
+
+  void _redo() {
+    setState(() {
+      if (_redoStrokes.isNotEmpty) {
+        _data.strokes.add(_redoStrokes.removeLast());
+      } else if (_redoItems.isNotEmpty) {
+        _data.items.add(_redoItems.removeLast());
+      }
+    });
+    _markChanged();
+  }
+
+  void _deleteItem(LocalBoardItem item) {
+    setState(() {
+      _data.items.removeWhere((candidate) => candidate.id == item.id);
+      _redoItems.removeWhere((candidate) => candidate.id == item.id);
+    });
+    _markChanged();
+  }
+
+  Future<void> _addMedia() async {
+    final attachment = await pickAndCopyLocalAttachment();
+    if (attachment == null || !mounted) return;
+    setState(() {
+      _redoItems.clear();
+      _data.items.add(
+        LocalBoardItem(
+          id: const Uuid().v4(),
+          type: attachment.type == AttachmentType.video ? 'video' : 'image',
+          attachment: attachment,
+          x: 28,
+          y: 160,
+          width: 260,
+          height: 180,
+          color: Colors.black87,
+        ),
+      );
+    });
+    _markChanged();
+  }
+
+  Future<void> _addTextSection() async {
+    final result = await showDialog<LocalBoardItem>(
+      context: context,
+      builder: (ctx) => const _BoardTextDialog(),
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      _redoItems.clear();
+      _data.items.add(result);
+    });
+    _markChanged();
+  }
+
+  void _showStyleSheet() {
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder:
+          (ctx) => StatefulBuilder(
+            builder:
+                (ctx, setSheetState) => Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 18),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text("Pen", style: Theme.of(ctx).textTheme.titleMedium),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 10,
+                          children:
+                              _colors
+                                  .map(
+                                    (c) => InkWell(
+                                      onTap: () {
+                                        setState(() => _penColor = c);
+                                        setSheetState(() {});
+                                      },
+                                      child: CircleAvatar(
+                                        backgroundColor: c,
+                                        child:
+                                            _penColor == c
+                                                ? const Icon(
+                                                  Icons.check,
+                                                  color: Colors.white,
+                                                )
+                                                : null,
+                                      ),
+                                    ),
+                                  )
+                                  .toList(),
+                        ),
+                        Slider(
+                          label: "Thickness ${_penWidth.toStringAsFixed(1)}",
+                          min: 1,
+                          max: 18,
+                          value: _penWidth,
+                          onChanged: (v) {
+                            setState(() => _penWidth = v);
+                            setSheetState(() {});
+                          },
+                        ),
+                        Slider(
+                          label: "Density ${(_penOpacity * 100).round()}%",
+                          min: 0.15,
+                          max: 1,
+                          value: _penOpacity,
+                          onChanged: (v) {
+                            setState(() => _penOpacity = v);
+                            setSheetState(() {});
+                          },
+                        ),
+                        const Divider(),
+                        Text(
+                          "Paper",
+                          style: Theme.of(ctx).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 8),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              _paperOption(
+                                ctx,
+                                0,
+                                "Plain",
+                                Icons.note_outlined,
+                                setSheetState,
+                              ),
+                              _paperOption(
+                                ctx,
+                                1,
+                                "Book",
+                                Icons.menu_book_outlined,
+                                setSheetState,
+                              ),
+                              _paperOption(
+                                ctx,
+                                2,
+                                "Grid",
+                                Icons.grid_4x4_rounded,
+                                setSheetState,
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          "Theme",
+                          style: Theme.of(ctx).textTheme.titleMedium,
+                        ),
+                        Wrap(
+                          spacing: 10,
+                          children:
+                              _themes.asMap().entries.map((entry) {
+                                return InkWell(
+                                  onTap: () {
+                                    setState(
+                                      () => _data.themeIndex = entry.key,
+                                    );
+                                    setSheetState(() {});
+                                    _markChanged();
+                                  },
+                                  child: CircleAvatar(
+                                    backgroundColor: entry.value,
+                                    child:
+                                        _data.themeIndex == entry.key
+                                            ? const Icon(Icons.check)
+                                            : null,
+                                  ),
+                                );
+                              }).toList(),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+          ),
+    );
+  }
+
+  Widget _paperOption(
+    BuildContext context,
+    int value,
+    String label,
+    IconData icon,
+    StateSetter setSheetState,
+  ) {
+    final selected = _data.paperIndex == value;
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(right: 10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () {
+          setState(() => _data.paperIndex = value);
+          setSheetState(() {});
+          _markChanged();
+        },
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          width: 116,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: selected ? scheme.primaryContainer : scheme.surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: selected ? scheme.primary : scheme.outlineVariant,
+              width: selected ? 2 : 1,
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                color: selected ? scheme.primary : scheme.onSurfaceVariant,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  color:
+                      selected ? scheme.onPrimaryContainer : scheme.onSurface,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showEmojiSheet() {
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder:
+          (ctx) => DefaultTabController(
+            length: _emojiSections.length,
+            child: SizedBox(
+              height: MediaQuery.of(ctx).size.height * 0.72,
+              child: Column(
+                children: [
+                  TabBar(
+                    isScrollable: true,
+                    tabs:
+                        _emojiSections.keys
+                            .map((section) => Tab(text: section))
+                            .toList(),
+                  ),
+                  Expanded(
+                    child: TabBarView(
+                      children:
+                          _emojiSections.values.map((emojis) {
+                            return GridView.builder(
+                              padding: const EdgeInsets.all(16),
+                              gridDelegate:
+                                  const SliverGridDelegateWithMaxCrossAxisExtent(
+                                    maxCrossAxisExtent: 56,
+                                    mainAxisSpacing: 10,
+                                    crossAxisSpacing: 10,
+                                  ),
+                              itemCount: emojis.length,
+                              itemBuilder: (context, index) {
+                                final emoji = emojis[index];
+                                return InkWell(
+                                  borderRadius: BorderRadius.circular(14),
+                                  onTap: () {
+                                    setState(() => _data.emoji = emoji);
+                                    _markChanged();
+                                    Navigator.pop(ctx);
+                                  },
+                                  child: Center(
+                                    child: Text(
+                                      emoji,
+                                      style: const TextStyle(fontSize: 30),
+                                    ),
+                                  ),
+                                );
+                              },
+                            );
+                          }).toList(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canUndo = _data.strokes.isNotEmpty || _data.items.isNotEmpty;
+    final canRedo = _redoStrokes.isNotEmpty || _redoItems.isNotEmpty;
+    final bg = _themes[_data.themeIndex.clamp(0, _themes.length - 1)];
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text("${_data.emoji} Study Board"),
+        actions: [
+          IconButton(
+            tooltip: "Bookmark",
+            onPressed: () {
+              setState(() => _data.bookmarked = !_data.bookmarked);
+              _markChanged();
+            },
+            icon: Icon(
+              _data.bookmarked ? Icons.bookmark : Icons.bookmark_border,
+            ),
+          ),
+          IconButton(
+            tooltip: "Emoji",
+            onPressed: _showEmojiSheet,
+            icon: const Icon(Icons.emoji_emotions_outlined),
+          ),
+          IconButton(
+            tooltip: "Style",
+            onPressed: _showStyleSheet,
+            icon: const Icon(Icons.tune_rounded),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              children: [
+                FilterChip(
+                  selected: _isDrawing,
+                  onSelected: (v) => setState(() => _isDrawing = v),
+                  avatar: const Icon(Icons.edit),
+                  label: const Text("Write"),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  onPressed: canUndo ? _undo : null,
+                  icon: const Icon(Icons.undo),
+                ),
+                IconButton(
+                  onPressed: canRedo ? _redo : null,
+                  icon: const Icon(Icons.redo),
+                ),
+                FilledButton.icon(
+                  onPressed: _addTextSection,
+                  icon: const Icon(Icons.notes_rounded),
+                  label: const Text("Section"),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: _addMedia,
+                  icon: const Icon(Icons.add_photo_alternate_outlined),
+                  label: const Text("Diagram/Video"),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: InteractiveViewer(
+              constrained: false,
+              boundaryMargin: const EdgeInsets.all(600),
+              minScale: 0.5,
+              maxScale: 3,
+              child: GestureDetector(
+                onPanStart:
+                    _isDrawing ? (d) => _startStroke(d.localPosition) : null,
+                onPanUpdate:
+                    _isDrawing ? (d) => _addStrokePoint(d.localPosition) : null,
+                child: Container(
+                  width: 1200,
+                  height: 1600,
+                  color: bg,
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: CustomPaint(
+                          painter: _BoardPaperPainter(_data.paperIndex),
+                        ),
+                      ),
+                      Positioned.fill(
+                        child: CustomPaint(
+                          painter: _BoardStrokePainter(_data.strokes),
+                        ),
+                      ),
+                      ..._data.items.map((item) => _buildBoardItem(item)),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBoardItem(LocalBoardItem item) {
+    final child =
+        item.type == 'text'
+            ? _BoardTextItem(item: item, onChanged: _markChanged)
+            : _BoardMediaItem(item: item);
+
+    return Positioned(
+      left: item.x,
+      top: item.y,
+      width: item.width,
+      height: item.height,
+      child: GestureDetector(
+        onPanUpdate: (details) {
+          setState(() {
+            item.x += details.delta.dx;
+            item.y += details.delta.dy;
+          });
+          _markChanged();
+        },
+        child: Stack(
+          children: [
+            Positioned.fill(child: child),
+            Positioned(
+              top: 4,
+              right: 4,
+              child: Material(
+                color: Theme.of(context).colorScheme.error,
+                shape: const CircleBorder(),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: () => _deleteItem(item),
+                  child: const Padding(
+                    padding: EdgeInsets.all(6),
+                    child: Icon(Icons.close, size: 16, color: Colors.white),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              right: 0,
+              bottom: 0,
+              child: GestureDetector(
+                onPanUpdate: (details) {
+                  setState(() {
+                    item.width = max(120, item.width + details.delta.dx);
+                    item.height = max(90, item.height + details.delta.dy);
+                  });
+                  _markChanged();
+                },
+                child: Container(
+                  padding: const EdgeInsets.all(4),
+                  color: Theme.of(context).colorScheme.primary,
+                  child: const Icon(
+                    Icons.open_in_full,
+                    size: 14,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BoardTextDialog extends StatefulWidget {
+  const _BoardTextDialog();
+
+  @override
+  State<_BoardTextDialog> createState() => _BoardTextDialogState();
+}
+
+class _BoardTextDialogState extends State<_BoardTextDialog> {
+  final _controller = TextEditingController();
+  Color _color = Colors.black87;
+  double _fontSize = 16;
+  bool _bullets = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text("New note section"),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _controller,
+              minLines: 3,
+              maxLines: 6,
+              decoration: const InputDecoration(
+                hintText: "Write a short section",
+              ),
+            ),
+            Slider(
+              min: 12,
+              max: 30,
+              value: _fontSize,
+              label: _fontSize.round().toString(),
+              onChanged: (v) => setState(() => _fontSize = v),
+            ),
+            CheckboxListTile(
+              value: _bullets,
+              onChanged: (v) => setState(() => _bullets = v ?? false),
+              title: const Text("Bullet points"),
+            ),
+            Wrap(
+              spacing: 8,
+              children:
+                  _NoteStudyBoardScreenState._colors
+                      .map(
+                        (c) => InkWell(
+                          onTap: () => setState(() => _color = c),
+                          child: CircleAvatar(
+                            backgroundColor: c,
+                            child:
+                                _color == c
+                                    ? const Icon(
+                                      Icons.check,
+                                      color: Colors.white,
+                                    )
+                                    : null,
+                          ),
+                        ),
+                      )
+                      .toList(),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text("Cancel"),
+        ),
+        FilledButton(
+          onPressed: () {
+            final text = _controller.text.trim();
+            if (text.isEmpty) return;
+            Navigator.pop(
+              context,
+              LocalBoardItem(
+                id: const Uuid().v4(),
+                type: 'text',
+                text: text,
+                x: 32,
+                y: 120,
+                width: 280,
+                height: 170,
+                color: _color,
+                fontSize: _fontSize,
+                bullets: _bullets,
+              ),
+            );
+          },
+          child: const Text("Add"),
+        ),
+      ],
+    );
+  }
+}
+
+class _BoardTextItem extends StatelessWidget {
+  final LocalBoardItem item;
+  final VoidCallback onChanged;
+
+  const _BoardTextItem({required this.item, required this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    final lines = (item.text ?? '').split('\n');
+    return Card(
+      elevation: 2,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: item.color.withOpacity(0.28)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 8, 44, 8),
+            color: item.color.withOpacity(0.10),
+            child: Row(
+              children: [
+                Icon(Icons.sticky_note_2_outlined, size: 16, color: item.color),
+                const SizedBox(width: 6),
+                Text(
+                  "Note section",
+                  style: TextStyle(
+                    color: item.color,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child:
+                  item.bullets
+                      ? ListView(
+                        padding: EdgeInsets.zero,
+                        children:
+                            lines
+                                .where((l) => l.trim().isNotEmpty)
+                                .map(
+                                  (l) => Text(
+                                    "• ${l.trim()}",
+                                    style: TextStyle(
+                                      color: item.color,
+                                      fontSize: item.fontSize,
+                                      height: 1.35,
+                                    ),
+                                  ),
+                                )
+                                .toList(),
+                      )
+                      : SingleChildScrollView(
+                        child: Text(
+                          item.text ?? '',
+                          style: TextStyle(
+                            color: item.color,
+                            fontSize: item.fontSize,
+                            height: 1.35,
+                          ),
+                        ),
+                      ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _BoardMediaItem extends StatefulWidget {
+  final LocalBoardItem item;
+
+  const _BoardMediaItem({required this.item});
+
+  @override
+  State<_BoardMediaItem> createState() => _BoardMediaItemState();
+}
+
+class _BoardMediaItemState extends State<_BoardMediaItem> {
+  VideoPlayerController? _videoController;
+  Object? _videoError;
+  bool _isVideoReady = false;
+
+  Attachment? get attachment => widget.item.attachment;
+
+  @override
+  void initState() {
+    super.initState();
+    _initVideoIfNeeded();
+  }
+
+  @override
+  void didUpdateWidget(covariant _BoardMediaItem oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.attachment?.localPath !=
+        widget.item.attachment?.localPath) {
+      _disposeVideo();
+      _initVideoIfNeeded();
+    }
+  }
+
+  Future<void> _initVideoIfNeeded() async {
+    final current = attachment;
+    if (current == null || current.type != AttachmentType.video) return;
+    try {
+      final file = File(current.localPath);
+      if (!await file.exists()) throw Exception('Video file not found');
+      final controller = VideoPlayerController.file(file);
+      await controller.initialize();
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+      _videoController = controller;
+      setState(() => _isVideoReady = true);
+    } catch (e) {
+      if (mounted) setState(() => _videoError = e);
+    }
+  }
+
+  Future<void> _disposeVideo() async {
+    final controller = _videoController;
+    _videoController = null;
+    _isVideoReady = false;
+    _videoError = null;
+    await controller?.dispose();
+  }
+
+  @override
+  void dispose() {
+    _videoController?.dispose();
+    super.dispose();
+  }
+
+  void _toggleVideo() {
+    final controller = _videoController;
+    if (controller == null || !_isVideoReady) return;
+    setState(() {
+      controller.value.isPlaying ? controller.pause() : controller.play();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final current = attachment;
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      elevation: 4,
+      child:
+          current == null
+              ? const Center(child: Icon(Icons.broken_image_outlined))
+              : current.type == AttachmentType.video
+              ? _buildVideo(current)
+              : InkWell(
+                onTap: () => openLocalAttachment(context, current),
+                child: Image.file(File(current.localPath), fit: BoxFit.cover),
+              ),
+    );
+  }
+
+  Widget _buildVideo(Attachment current) {
+    final controller = _videoController;
+    if (_videoError != null) {
+      return Container(
+        color: Colors.black87,
+        alignment: Alignment.center,
+        padding: const EdgeInsets.all(12),
+        child: const Text(
+          "Video unavailable",
+          style: TextStyle(color: Colors.white),
+          textAlign: TextAlign.center,
+        ),
+      );
+    }
+    if (!_isVideoReady || controller == null) {
+      return const ColoredBox(
+        color: Colors.black87,
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        FittedBox(
+          fit: BoxFit.contain,
+          child: SizedBox(
+            width: controller.value.size.width,
+            height: controller.value.size.height,
+            child: VideoPlayer(controller),
+          ),
+        ),
+        Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: _toggleVideo,
+            child: Center(
+              child: AnimatedOpacity(
+                opacity: controller.value.isPlaying ? 0.0 : 1.0,
+                duration: const Duration(milliseconds: 180),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.42),
+                    shape: BoxShape.circle,
+                  ),
+                  padding: const EdgeInsets.all(10),
+                  child: const Icon(
+                    Icons.play_arrow_rounded,
+                    size: 42,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          left: 8,
+          right: 8,
+          bottom: 8,
+          child: VideoProgressIndicator(
+            controller,
+            allowScrubbing: true,
+            colors: const VideoProgressColors(
+              playedColor: Colors.white,
+              bufferedColor: Colors.white38,
+              backgroundColor: Colors.black45,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _BoardPaperPainter extends CustomPainter {
+  final int paperIndex;
+
+  const _BoardPaperPainter(this.paperIndex);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint =
+        Paint()
+          ..color = Colors.black.withOpacity(0.08)
+          ..strokeWidth = 1;
+    if (paperIndex == 1 || paperIndex == 2) {
+      for (double y = 48; y < size.height; y += 36) {
+        canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
+      }
+    }
+    if (paperIndex == 2) {
+      for (double x = 48; x < size.width; x += 36) {
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _BoardPaperPainter oldDelegate) =>
+      oldDelegate.paperIndex != paperIndex;
+}
+
+class _BoardStrokePainter extends CustomPainter {
+  final List<LocalBoardStroke> strokes;
+
+  const _BoardStrokePainter(this.strokes);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (final stroke in strokes) {
+      if (stroke.points.length < 2) continue;
+      final paint =
+          Paint()
+            ..color = stroke.color.withOpacity(stroke.opacity)
+            ..strokeWidth = stroke.width
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round
+            ..style = PaintingStyle.stroke;
+      final path =
+          Path()..moveTo(stroke.points.first.dx, stroke.points.first.dy);
+      for (final point in stroke.points.skip(1)) {
+        path.lineTo(point.dx, point.dy);
+      }
+      canvas.drawPath(path, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _BoardStrokePainter oldDelegate) => true;
+}
+
 class EditNoteScreen extends StatefulWidget {
   final String? noteId;
   const EditNoteScreen({super.key, this.noteId});
@@ -8655,6 +10239,7 @@ class _EditNoteScreenState extends State<EditNoteScreen> {
   bool _hasUnsavedChanges = false;
   Timer? _autoSaveTimer;
   List<String> _categories = []; // Category State
+  List<Attachment> _attachments = [];
 
   final AppLogger _logger = AppLogger();
 
@@ -8729,6 +10314,7 @@ class _EditNoteScreenState extends State<EditNoteScreen> {
     _titleController.text = _currentNote!.title;
     _contentController.text = _currentNote!.content;
     _categories = List<String>.from(_currentNote!.categories ?? []);
+    _attachments = List<Attachment>.from(_currentNote!.attachments);
   }
 
   Future<void> _saveNote({bool isFinal = false}) async {
@@ -8745,6 +10331,7 @@ class _EditNoteScreenState extends State<EditNoteScreen> {
       content: _contentController.text,
       lastModifiedTimestamp: DateTime.now(),
       categories: _categories, // Save the categories
+      attachments: _attachments,
     );
     await context.read<NoteManager>().updateNote(updatedNote);
 
@@ -8819,6 +10406,86 @@ class _EditNoteScreenState extends State<EditNoteScreen> {
     );
   }
 
+  Future<void> _attachFile() async {
+    if (kIsWeb) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            'File attachments are not currently supported on Web.',
+          ),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
+      return;
+    }
+
+    try {
+      final attachment = await pickAndCopyLocalAttachment();
+      if (attachment == null || !mounted) return;
+      setState(() {
+        _attachments.add(attachment);
+      });
+      _onChanged();
+      HapticFeedback.lightImpact();
+    } catch (e) {
+      _logger.log("Error attaching note file: $e");
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Error attaching file: ${e.toString()}'),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
+    }
+  }
+
+  Future<void> _addScribble() async {
+    if (kIsWeb) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            'Scribbles are saved as local files on mobile only.',
+          ),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
+      return;
+    }
+
+    final attachment = await showModalBottomSheet<Attachment>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => const NoteScribbleSheet(),
+    );
+    if (attachment == null || !mounted) return;
+    setState(() {
+      _attachments.add(attachment);
+    });
+    _onChanged();
+    HapticFeedback.mediumImpact();
+  }
+
+  Future<void> _viewAttachment(Attachment attachment) async {
+    await openLocalAttachment(context, attachment);
+  }
+
+  void _openStudyBoard() {
+    if (_currentNoteId == null) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder:
+            (_) => NoteStudyBoardScreen(
+              noteId: _currentNoteId!,
+              noteTitle:
+                  _titleController.text.trim().isEmpty
+                      ? "Untitled Note"
+                      : _titleController.text.trim(),
+            ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.noteId != null) {
@@ -8863,6 +10530,21 @@ class _EditNoteScreenState extends State<EditNoteScreen> {
                       onPressed: _linkTask,
                     ),
                     IconButton(
+                      icon: const Icon(Icons.draw_rounded),
+                      tooltip: "Add Scribble",
+                      onPressed: _addScribble,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.menu_book_rounded),
+                      tooltip: "Study Board",
+                      onPressed: _openStudyBoard,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.attach_file_rounded),
+                      tooltip: "Attach File",
+                      onPressed: _attachFile,
+                    ),
+                    IconButton(
                       icon: const Icon(Icons.delete_outline),
                       tooltip: "Delete Note",
                       onPressed: _deleteNote,
@@ -8903,17 +10585,30 @@ class _EditNoteScreenState extends State<EditNoteScreen> {
                             // 2. Category Input (ADDED HERE)
                             SliverToBoxAdapter(
                               child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 16.0,
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  8,
+                                  16,
+                                  8,
                                 ),
-                                child: CategoryInput(
-                                  selectedCategories: _categories,
-                                  onChanged: (newCategories) {
-                                    setState(() {
-                                      _categories = newCategories;
-                                      _onChanged(); // Trigger auto-save
-                                    });
-                                  },
+                                child: Material(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .surfaceContainerHighest
+                                      .withOpacity(0.34),
+                                  borderRadius: BorderRadius.circular(14),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(12),
+                                    child: CategoryInput(
+                                      selectedCategories: _categories,
+                                      onChanged: (newCategories) {
+                                        setState(() {
+                                          _categories = newCategories;
+                                          _onChanged(); // Trigger auto-save
+                                        });
+                                      },
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -8938,6 +10633,22 @@ class _EditNoteScreenState extends State<EditNoteScreen> {
                                         ).colorScheme.onSurfaceVariant,
                                     fontWeight: FontWeight.w700,
                                   ),
+                                ),
+                              ),
+                            ),
+                            SliverToBoxAdapter(child: _buildAttachmentsView()),
+                            SliverToBoxAdapter(
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  0,
+                                  16,
+                                  12,
+                                ),
+                                child: FilledButton.icon(
+                                  onPressed: _openStudyBoard,
+                                  icon: const Icon(Icons.menu_book_rounded),
+                                  label: const Text("Open Study Board"),
                                 ),
                               ),
                             ),
@@ -8989,6 +10700,64 @@ class _EditNoteScreenState extends State<EditNoteScreen> {
                     ],
                   ),
                 ),
+      ),
+    );
+  }
+
+  Widget _buildAttachmentsView() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                "ATTACHMENTS",
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: Theme.of(context).colorScheme.primary,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: _addScribble,
+                icon: const Icon(Icons.draw_rounded, size: 18),
+                label: const Text("Scribble"),
+              ),
+              TextButton.icon(
+                onPressed: _attachFile,
+                icon: const Icon(Icons.attach_file_rounded, size: 18),
+                label: const Text("File"),
+              ),
+            ],
+          ),
+          if (_attachments.isEmpty)
+            Text(
+              "No attachments yet.",
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            )
+          else
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children:
+                  _attachments
+                      .map(
+                        (attachment) => AttachmentChip(
+                          attachment: attachment,
+                          onPressed: () => _viewAttachment(attachment),
+                          onDelete: () {
+                            setState(() => _attachments.remove(attachment));
+                            _onChanged();
+                          },
+                        ),
+                      )
+                      .toList(),
+            ),
+        ],
       ),
     );
   }
@@ -9060,6 +10829,281 @@ class _EditNoteScreenState extends State<EditNoteScreen> {
       ],
     );
   }
+}
+
+class NoteScribbleSheet extends StatefulWidget {
+  const NoteScribbleSheet({super.key});
+
+  @override
+  State<NoteScribbleSheet> createState() => _NoteScribbleSheetState();
+}
+
+class ScribbleStroke {
+  final Color color;
+  final List<Offset> points;
+
+  ScribbleStroke({required this.color, required this.points});
+}
+
+class _NoteScribbleSheetState extends State<NoteScribbleSheet> {
+  static const List<Color> _palette = [
+    Colors.black87,
+    Color(0xFFE03131),
+    Color(0xFF1971C2),
+    Color(0xFF2F9E44),
+    Color(0xFFF08C00),
+    Color(0xFF9C36B5),
+  ];
+
+  final List<ScribbleStroke> _strokes = [];
+  final List<ScribbleStroke> _redoStack = [];
+  Size _canvasSize = Size.zero;
+  bool _isSaving = false;
+  Color _selectedColor = Colors.black87;
+
+  void _addPoint(Offset localPosition) {
+    if (_canvasSize == Size.zero) return;
+    final clamped = Offset(
+      localPosition.dx.clamp(0.0, _canvasSize.width),
+      localPosition.dy.clamp(0.0, _canvasSize.height),
+    );
+    setState(() => _strokes.last.points.add(clamped));
+  }
+
+  Future<void> _save() async {
+    if (_strokes.every((stroke) => stroke.points.length < 2)) return;
+    setState(() => _isSaving = true);
+
+    try {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.scale(2);
+      _ScribblePainter(
+        _strokes,
+        paintBackground: true,
+      ).paint(canvas, _canvasSize);
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(
+        (_canvasSize.width * 2).round(),
+        (_canvasSize.height * 2).round(),
+      );
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (byteData == null) throw Exception('Could not encode drawing.');
+
+      final appDir = await getApplicationDocumentsDirectory();
+      final attachmentDir = Directory(p_path.join(appDir.path, 'attachments'));
+      if (!await attachmentDir.exists()) {
+        await attachmentDir.create(recursive: true);
+      }
+      final fileName =
+          'scribble_${DateFormat('yyyyMMdd_HHmmss').format(DateTime.now())}.png';
+      final file = File(p_path.join(attachmentDir.path, fileName));
+      await file.writeAsBytes(byteData.buffer.asUint8List());
+
+      if (!mounted) return;
+      Navigator.pop(
+        context,
+        Attachment(
+          id: const Uuid().v4(),
+          localPath: file.path,
+          fileName: fileName,
+          type: AttachmentType.image,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Could not save scribble: $e'),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
+    }
+  }
+
+  void _undo() {
+    if (_strokes.isEmpty) return;
+    setState(() {
+      _redoStack.add(_strokes.removeLast());
+    });
+  }
+
+  void _redo() {
+    if (_redoStack.isEmpty) return;
+    setState(() {
+      _strokes.add(_redoStack.removeLast());
+    });
+  }
+
+  void _clear() {
+    setState(() {
+      _strokes.clear();
+      _redoStack.clear();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + bottomInset),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Text(
+                  "Scribble",
+                  style: Theme.of(
+                    context,
+                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w900),
+                ),
+                const Spacer(),
+                IconButton(
+                  tooltip: "Undo",
+                  onPressed: _strokes.isEmpty ? null : _undo,
+                  icon: const Icon(Icons.undo_rounded),
+                ),
+                IconButton(
+                  tooltip: "Redo",
+                  onPressed: _redoStack.isEmpty ? null : _redo,
+                  icon: const Icon(Icons.redo_rounded),
+                ),
+                IconButton(
+                  tooltip: "Clear",
+                  onPressed: _strokes.isEmpty ? null : _clear,
+                  icon: const Icon(Icons.delete_sweep_outlined),
+                ),
+                FilledButton.icon(
+                  onPressed: _isSaving ? null : _save,
+                  icon:
+                      _isSaving
+                          ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                          : const Icon(Icons.check),
+                  label: const Text("Save"),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 40,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: _palette.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 10),
+                itemBuilder: (context, index) {
+                  final color = _palette[index];
+                  final isSelected = color == _selectedColor;
+                  return Tooltip(
+                    message: "Color ${index + 1}",
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => setState(() => _selectedColor = color),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: color,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color:
+                                isSelected
+                                    ? Theme.of(context).colorScheme.primary
+                                    : Theme.of(
+                                      context,
+                                    ).colorScheme.outlineVariant,
+                            width: isSelected ? 4 : 1,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 12),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final width = constraints.maxWidth;
+                final height = min(360.0, max(240.0, width * 0.72));
+                _canvasSize = Size(width, height);
+                return GestureDetector(
+                  onPanStart: (details) {
+                    setState(() {
+                      _redoStack.clear();
+                      _strokes.add(
+                        ScribbleStroke(
+                          color: _selectedColor,
+                          points: [details.localPosition],
+                        ),
+                      );
+                    });
+                  },
+                  onPanUpdate: (details) => _addPoint(details.localPosition),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(16),
+                    child: CustomPaint(
+                      foregroundPainter: _ScribblePainter(_strokes),
+                      child: Container(
+                        width: width,
+                        height: height,
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          border: Border.all(
+                            color: Theme.of(context).colorScheme.outlineVariant,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ScribblePainter extends CustomPainter {
+  final List<ScribbleStroke> strokes;
+  final bool paintBackground;
+
+  const _ScribblePainter(this.strokes, {this.paintBackground = false});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (paintBackground) {
+      canvas.drawRect(Offset.zero & size, Paint()..color = Colors.white);
+    }
+    for (final stroke in strokes) {
+      if (stroke.points.length < 2) continue;
+      final paint =
+          Paint()
+            ..color = stroke.color
+            ..strokeWidth = 4
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round
+            ..style = PaintingStyle.stroke;
+      final path =
+          Path()..moveTo(stroke.points.first.dx, stroke.points.first.dy);
+      for (final point in stroke.points.skip(1)) {
+        path.lineTo(point.dx, point.dy);
+      }
+      canvas.drawPath(path, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ScribblePainter oldDelegate) => true;
 }
 
 // --- /lib/src/features/calendar/calendar_view.dart ---
@@ -9292,6 +11336,8 @@ class AttachmentChip extends StatelessWidget {
         return Icons.picture_as_pdf_outlined;
       case AttachmentType.audio:
         return Icons.audiotrack_outlined;
+      case AttachmentType.video:
+        return Icons.play_circle_outline_rounded;
       default:
         return Icons.insert_drive_file_outlined;
     }
@@ -9442,7 +11488,7 @@ class _ChangeUsernameScreenState extends State<ChangeUsernameScreen> {
             backgroundColor: Colors.green,
           ),
         );
-        Navigator.of(context).pop();
+        Navigator.of(context).pop(_controller.text.trim());
       }
     } catch (e) {
       if (mounted) {
@@ -11167,7 +13213,7 @@ class TermsScreen extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Last Updated: July 15, 2025',
+              'Last Updated: April 29, 2026',
               style: Theme.of(
                 context,
               ).textTheme.bodySmall?.copyWith(fontStyle: FontStyle.italic),
@@ -11186,7 +13232,7 @@ class TermsScreen extends StatelessWidget {
             _buildSection(
               context,
               '3. User-Generated Content (UGC)',
-              'You are solely responsible for all the tasks, notes, attachments, and any other content you create, upload, or store within the App ("User Content"). You retain full ownership and all intellectual property rights to your User Content.\n\nBy using the App, you grant us a limited, worldwide, non-exclusive, royalty-free license to host, store, reproduce, and transmit your User Content solely for the purpose of operating, providing, and improving the App s services to you. This license terminates when you delete your User Content or your account.',
+              'You are solely responsible for all the tasks, notes, attachments, study boards, drawings, diagrams, videos, and any other content you create, upload, or store within the App ("User Content"). You retain full ownership and all intellectual property rights to your User Content.\n\nBy using cloud-backed features, you grant us a limited, worldwide, non-exclusive, royalty-free license to host, store, reproduce, and transmit cloud-synced User Content solely for operating and providing the App. Local-only content, including rich Study Board layout data and local media files, remains on your device unless you choose to share, export, back up, or sync it through another service.',
             ),
             _buildSection(
               context,
@@ -11266,7 +13312,7 @@ class PrivacyPolicyScreen extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Last Updated: July 15, 2025',
+              'Last Updated: April 29, 2026',
               style: Theme.of(
                 context,
               ).textTheme.bodySmall?.copyWith(fontStyle: FontStyle.italic),
@@ -11284,10 +13330,11 @@ class PrivacyPolicyScreen extends StatelessWidget {
                   'A. Information You Provide Directly:\n'
                   '"  Account Information: When you register, we collect your username, email address, and a securely hashed password.\n'
                   '"  User Content: We collect the tasks, notes, subtasks, categories, and other data you create and input into the App.\n'
-                  '"  Attachments: The App stores any files you attach (images, PDFs, etc.) in a private directory on your local device. We only store metadata (like file names) in our database to help you manage them; the file contents are not uploaded to our servers.\n\n'
+                  '"  Attachments: The App stores files you attach (images, PDFs, audio, videos, and other files) in a private directory on your local device. We only store metadata needed to help you manage them; the file contents are not uploaded to our servers by this feature.\n'
+                  '"  Local Study Board Data: Handwriting strokes, diagrams, board layout, note themes, paper style, bookmarks, emojis, media placement, and rich local board settings are saved on your device and are not added to Firebase by this update.\n\n'
                   'B. Information Collected Automatically:\n'
                   '"  Usage Data: To enhance your experience, we collect anonymous, aggregated data on how you interact with App features (e.g., feature usage frequency, session duration). This data is not personally identifiable.\n'
-                  '"  Device Storage Data (Local): The App uses your device\'s local storage to save your theme preference, unsaved drafts, recent search history, and task priority usage to provide smart defaults. This data remains on your device.',
+                  '"  Device Storage Data (Local): The App uses your device\'s local storage to save your theme preference, unsaved drafts, recent search history, task priority usage, rich note board settings, and local media references. This data remains on your device unless you choose to back it up or share it.',
             ),
             _buildSection(
               context,
@@ -11309,7 +13356,7 @@ class PrivacyPolicyScreen extends StatelessWidget {
             _buildSection(
               context,
               '5. Data Security',
-              'We prioritize the security of your data. We leverage the robust security measures of Google Firebase to protect your information from unauthorized access, alteration, or disclosure. Since attachments are stored locally, their security is also dependent on the security of your device.',
+              'We prioritize the security of your data. We leverage the robust security measures of Google Firebase for account and cloud-synced data. Local-only files, rich note boards, drawings, videos, and attachments are protected by your device security, operating system protections, and any backup choices you make.',
             ),
             _buildSection(
               context,
@@ -11429,6 +13476,83 @@ class ImageViewerScreen extends StatelessWidget {
                       initialAlignment: InitialAlignment.center,
                     );
                   },
+                ),
+      ),
+    );
+  }
+}
+
+class LocalVideoViewerScreen extends StatefulWidget {
+  final String filePath;
+  const LocalVideoViewerScreen({super.key, required this.filePath});
+
+  @override
+  State<LocalVideoViewerScreen> createState() => _LocalVideoViewerScreenState();
+}
+
+class _LocalVideoViewerScreenState extends State<LocalVideoViewerScreen> {
+  VideoPlayerController? _videoController;
+  ChewieController? _chewieController;
+  Object? _error;
+  bool _isReady = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _initialize();
+  }
+
+  Future<void> _initialize() async {
+    try {
+      final controller = VideoPlayerController.file(File(widget.filePath));
+      await controller.initialize();
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+      _videoController = controller;
+      _chewieController = ChewieController(
+        videoPlayerController: controller,
+        autoPlay: false,
+        looping: false,
+        allowFullScreen: true,
+        allowMuting: true,
+        showControls: true,
+      );
+      setState(() => _isReady = true);
+    } catch (e) {
+      if (mounted) setState(() => _error = e);
+    }
+  }
+
+  @override
+  void dispose() {
+    _chewieController?.dispose();
+    _videoController?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fileName = p_path.basename(widget.filePath);
+    return Scaffold(
+      appBar: AppBar(title: Text(fileName)),
+      body: Center(
+        child:
+            _error != null
+                ? Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(
+                    'This video could not be played in-app.',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.bodyLarge,
+                  ),
+                )
+                : !_isReady || _chewieController == null
+                ? const CircularProgressIndicator()
+                : AspectRatio(
+                  aspectRatio: _videoController!.value.aspectRatio,
+                  child: Chewie(controller: _chewieController!),
                 ),
       ),
     );
@@ -12620,6 +14744,7 @@ class _CategoryInputState extends State<CategoryInput> {
   }
 
   void _showOverlay() {
+    _removeOverlay();
     _overlayEntry = _createOverlayEntry();
     Overlay.of(context).insert(_overlayEntry!);
   }
